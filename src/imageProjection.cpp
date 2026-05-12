@@ -1,0 +1,592 @@
+#include "utility.hpp"
+#include "liwo_sam/CloudInfo.h"
+
+struct VelodynePointXYZIRT
+{
+    PCL_ADD_POINT4D
+    PCL_ADD_INTENSITY;
+    uint16_t ring;
+    float time;
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+} EIGEN_ALIGN16;
+POINT_CLOUD_REGISTER_POINT_STRUCT (VelodynePointXYZIRT,
+    (float, x, x) (float, y, y) (float, z, z) (float, intensity, intensity)
+    (uint16_t, ring, ring) (float, time, time)
+)
+
+struct OusterPointXYZIRT {
+    PCL_ADD_POINT4D;
+    float intensity;
+    uint32_t t;
+    uint16_t reflectivity;
+    uint8_t ring;
+    uint16_t noise;
+    uint32_t range;
+    EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+} EIGEN_ALIGN16;
+POINT_CLOUD_REGISTER_POINT_STRUCT(OusterPointXYZIRT,
+    (float, x, x) (float, y, y) (float, z, z) (float, intensity, intensity)
+    (uint32_t, t, t) (uint16_t, reflectivity, reflectivity)
+    (uint8_t, ring, ring) (uint16_t, noise, noise) (uint32_t, range, range)
+)
+
+using PointXYZIRT = VelodynePointXYZIRT;
+
+const int queueLength = 2000;
+
+class ImageProjection : public ParamServer
+{
+private:
+    std::mutex imuLock;
+    std::mutex odoLock;
+
+    ros::Subscriber subLaserCloud;
+    ros::CallbackQueue lidarCallbackQueue;
+    ros::Publisher pubExtractedCloud;
+    ros::Publisher pubLaserCloudInfo;
+
+    ros::Subscriber subImu;
+    ros::CallbackQueue imuCallbackQueue;
+    std::deque<sensor_msgs::Imu> imuQueue;
+
+    ros::Subscriber subOdom;
+    ros::CallbackQueue odomCallbackQueue;
+    std::deque<nav_msgs::Odometry> odomQueue;
+
+    std::deque<sensor_msgs::PointCloud2> cloudQueue;
+    sensor_msgs::PointCloud2 currentCloudMsg;
+
+    double *imuTime = new double[queueLength];
+    double *imuRotX = new double[queueLength];
+    double *imuRotY = new double[queueLength];
+    double *imuRotZ = new double[queueLength];
+
+    int imuPointerCur;
+    bool firstPointFlag;
+    Eigen::Affine3f transStartInverse;
+
+    pcl::PointCloud<PointXYZIRT>::Ptr laserCloudIn;
+    pcl::PointCloud<OusterPointXYZIRT>::Ptr tmpOusterCloudIn;
+    pcl::PointCloud<PointType>::Ptr   fullCloud;
+    pcl::PointCloud<PointType>::Ptr   extractedCloud;
+
+    int ringFlag = 0;
+    int deskewFlag;
+    cv::Mat rangeMat;
+
+    bool odomDeskewFlag;
+    float odomIncreX;
+    float odomIncreY;
+    float odomIncreZ;
+
+    liwo_sam::CloudInfo cloudInfo;
+    double timeScanCur;
+    double timeScanEnd;
+    std_msgs::Header cloudHeader;
+
+    vector<int> columnIdnCountVec;
+
+public:
+    ImageProjection() : deskewFlag(0)
+    {
+        // Separate callback queues for imu, odom, and lidar
+        nh.setCallbackQueue(&imuCallbackQueue);
+        subImu = nh.subscribe<sensor_msgs::Imu>(
+            imuTopic, 2000,
+            &ImageProjection::imuHandler, this);
+
+        nh.setCallbackQueue(&odomCallbackQueue);
+        subOdom = nh.subscribe<nav_msgs::Odometry>(
+            odomTopic + "_incremental", 2000,
+            &ImageProjection::odometryHandler, this);
+
+        nh.setCallbackQueue(&lidarCallbackQueue);
+        subLaserCloud = nh.subscribe<sensor_msgs::PointCloud2>(
+            pointCloudTopic, 5,
+            &ImageProjection::cloudHandler, this);
+
+        // Reset to default callback queue for publishers
+        nh.setCallbackQueue(nullptr);
+
+        pubExtractedCloud = nh.advertise<sensor_msgs::PointCloud2>(
+            "liwo_sam/deskew/cloud_deskewed", 1);
+        pubLaserCloudInfo = nh.advertise<liwo_sam::CloudInfo>(
+            "liwo_sam/deskew/cloud_info", 1);
+
+        allocateMemory();
+        resetParameters();
+
+        pcl::console::setVerbosityLevel(pcl::console::L_ERROR);
+    }
+
+    void allocateMemory()
+    {
+        laserCloudIn.reset(new pcl::PointCloud<PointXYZIRT>());
+        tmpOusterCloudIn.reset(new pcl::PointCloud<OusterPointXYZIRT>());
+        fullCloud.reset(new pcl::PointCloud<PointType>());
+        extractedCloud.reset(new pcl::PointCloud<PointType>());
+
+        fullCloud->points.resize(N_SCAN*Horizon_SCAN);
+
+        cloudInfo.start_ring_index.assign(N_SCAN, 0);
+        cloudInfo.end_ring_index.assign(N_SCAN, 0);
+
+        cloudInfo.point_col_ind.assign(N_SCAN*Horizon_SCAN, 0);
+        cloudInfo.point_range.assign(N_SCAN*Horizon_SCAN, 0);
+
+        resetParameters();
+    }
+
+    void resetParameters()
+    {
+        laserCloudIn->clear();
+        extractedCloud->clear();
+        rangeMat = cv::Mat(N_SCAN, Horizon_SCAN, CV_32F, cv::Scalar::all(FLT_MAX));
+
+        imuPointerCur = 0;
+        firstPointFlag = true;
+        odomDeskewFlag = false;
+
+        for (int i = 0; i < queueLength; ++i)
+        {
+            imuTime[i] = 0;
+            imuRotX[i] = 0;
+            imuRotY[i] = 0;
+            imuRotZ[i] = 0;
+        }
+        columnIdnCountVec.assign(N_SCAN, 0);
+    }
+
+    ~ImageProjection(){}
+
+    void imuHandler(const sensor_msgs::Imu::ConstPtr& imuMsg)
+    {
+        sensor_msgs::Imu thisImu = imuConverter(*imuMsg);
+        std::lock_guard<std::mutex> lock1(imuLock);
+        imuQueue.push_back(thisImu);
+    }
+
+    void odometryHandler(const nav_msgs::Odometry::ConstPtr& odometryMsg)
+    {
+        std::lock_guard<std::mutex> lock2(odoLock);
+        odomQueue.push_back(*odometryMsg);
+    }
+
+    void cloudHandler(const sensor_msgs::PointCloud2::ConstPtr& laserCloudMsg)
+    {
+        if (!cachePointCloud(laserCloudMsg))
+            return;
+
+        if (!deskewInfo())
+            return;
+
+        projectPointCloud();
+
+        cloudExtraction();
+
+        publishClouds();
+
+        resetParameters();
+    }
+
+    bool cachePointCloud(const sensor_msgs::PointCloud2::ConstPtr& laserCloudMsg)
+    {
+        cloudQueue.push_back(*laserCloudMsg);
+        if (cloudQueue.size() <= 2)
+            return false;
+
+        currentCloudMsg = std::move(cloudQueue.front());
+        cloudQueue.pop_front();
+        if (sensor == SensorType::VELODYNE || sensor == SensorType::LIVOX)
+        {
+            pcl::moveFromROSMsg(currentCloudMsg, *laserCloudIn);
+        }
+        else if (sensor == SensorType::OUSTER)
+        {
+            pcl::moveFromROSMsg(currentCloudMsg, *tmpOusterCloudIn);
+            laserCloudIn->points.resize(tmpOusterCloudIn->size());
+            laserCloudIn->is_dense = tmpOusterCloudIn->is_dense;
+            for (size_t i = 0; i < tmpOusterCloudIn->size(); i++)
+            {
+                auto &src = tmpOusterCloudIn->points[i];
+                auto &dst = laserCloudIn->points[i];
+                dst.x = src.x;
+                dst.y = src.y;
+                dst.z = src.z;
+                dst.intensity = src.intensity;
+                dst.ring = src.ring;
+                dst.time = src.t * 1e-9f;
+            }
+        }
+        else
+        {
+            ROS_ERROR_STREAM("Unknown sensor type: " << int(sensor));
+            ros::shutdown();
+        }
+
+        cloudHeader = currentCloudMsg.header;
+        timeScanCur = cloudHeader.stamp.toSec();
+        timeScanEnd = timeScanCur + laserCloudIn->points.back().time;
+
+        vector<int> indices;
+        pcl::removeNaNFromPointCloud(*laserCloudIn, *laserCloudIn, indices);
+
+        if (laserCloudIn->is_dense == false)
+        {
+            ROS_ERROR("Point cloud is not in dense format, please remove NaN points first!");
+            ros::shutdown();
+        }
+
+        if (ringFlag == 0)
+        {
+            ringFlag = -1;
+            for (int i = 0; i < (int)currentCloudMsg.fields.size(); ++i)
+            {
+                if (currentCloudMsg.fields[i].name == "ring")
+                {
+                    ringFlag = 1;
+                    break;
+                }
+            }
+            if (ringFlag == -1)
+            {
+                if (sensor == SensorType::VELODYNE) {
+                    ringFlag = 2;
+                } else {
+                    ROS_ERROR("Point cloud ring channel not available, please configure your point cloud data!");
+                    ros::shutdown();
+                }
+            }
+        }
+
+        if (deskewFlag == 0)
+        {
+            deskewFlag = -1;
+            for (auto &field : currentCloudMsg.fields)
+            {
+                if (field.name == "time" || field.name == "t")
+                {
+                    deskewFlag = 1;
+                    break;
+                }
+            }
+            if (deskewFlag == -1)
+                ROS_WARN("Point cloud timestamp not available, deskew function disabled, system will drift significantly!");
+        }
+
+        return true;
+    }
+
+    bool deskewInfo()
+    {
+        std::lock_guard<std::mutex> lock1(imuLock);
+        std::lock_guard<std::mutex> lock2(odoLock);
+
+        if (imuQueue.empty() ||
+            imuQueue.front().header.stamp.toSec() > timeScanCur ||
+            imuQueue.back().header.stamp.toSec() < timeScanEnd)
+        {
+            ROS_INFO("Waiting for IMU data ...");
+            return false;
+        }
+
+        imuDeskewInfo();
+        odomDeskewInfo();
+        return true;
+    }
+
+    void imuDeskewInfo()
+    {
+        cloudInfo.imu_available = false;
+
+        while (!imuQueue.empty())
+        {
+            if (imuQueue.front().header.stamp.toSec() < timeScanCur - 0.01)
+                imuQueue.pop_front();
+            else
+                break;
+        }
+
+        if (imuQueue.empty())
+            return;
+
+        imuPointerCur = 0;
+
+        for (int i = 0; i < (int)imuQueue.size(); ++i)
+        {
+            sensor_msgs::Imu thisImuMsg = imuQueue[i];
+            double currentImuTime = thisImuMsg.header.stamp.toSec();
+
+            if (currentImuTime <= timeScanCur)
+                imuRPY2rosRPY(&thisImuMsg, &cloudInfo.imu_roll_init, &cloudInfo.imu_pitch_init, &cloudInfo.imu_yaw_init);
+            if (currentImuTime > timeScanEnd + 0.01)
+                break;
+
+            if (imuPointerCur == 0){
+                imuRotX[0] = 0;
+                imuRotY[0] = 0;
+                imuRotZ[0] = 0;
+                imuTime[0] = currentImuTime;
+                ++imuPointerCur;
+                continue;
+            }
+
+            double angular_x, angular_y, angular_z;
+            imuAngular2rosAngular(&thisImuMsg, &angular_x, &angular_y, &angular_z);
+
+            double timeDiff = currentImuTime - imuTime[imuPointerCur-1];
+            imuRotX[imuPointerCur] = imuRotX[imuPointerCur-1] + angular_x * timeDiff;
+            imuRotY[imuPointerCur] = imuRotY[imuPointerCur-1] + angular_y * timeDiff;
+            imuRotZ[imuPointerCur] = imuRotZ[imuPointerCur-1] + angular_z * timeDiff;
+            imuTime[imuPointerCur] = currentImuTime;
+            ++imuPointerCur;
+        }
+
+        --imuPointerCur;
+
+        if (imuPointerCur <= 0)
+            return;
+
+        cloudInfo.imu_available = true;
+    }
+
+    void odomDeskewInfo()
+    {
+        cloudInfo.odom_available = false;
+
+        while (!odomQueue.empty())
+        {
+            if (odomQueue.front().header.stamp.toSec() < timeScanCur - 0.01)
+                odomQueue.pop_front();
+            else
+                break;
+        }
+
+        if (odomQueue.empty())
+            return;
+
+        if (odomQueue.front().header.stamp.toSec() > timeScanCur)
+            return;
+
+        nav_msgs::Odometry startOdomMsg;
+        for (int i = 0; i < (int)odomQueue.size(); ++i)
+        {
+            startOdomMsg = odomQueue[i];
+            if (startOdomMsg.header.stamp.toSec() < timeScanCur)
+                continue;
+            else
+                break;
+        }
+
+        tf2::Quaternion orientation;
+        tf2::fromMsg(startOdomMsg.pose.pose.orientation, orientation);
+        double roll, pitch, yaw;
+        tf2::Matrix3x3(orientation).getRPY(roll, pitch, yaw);
+
+        cloudInfo.initial_guess_x = startOdomMsg.pose.pose.position.x;
+        cloudInfo.initial_guess_y = startOdomMsg.pose.pose.position.y;
+        cloudInfo.initial_guess_z = startOdomMsg.pose.pose.position.z;
+        cloudInfo.initial_guess_roll = roll;
+        cloudInfo.initial_guess_pitch = pitch;
+        cloudInfo.initial_guess_yaw = yaw;
+        cloudInfo.odom_available = true;
+
+        odomDeskewFlag = false;
+        if (odomQueue.back().header.stamp.toSec() < timeScanEnd)
+            return;
+
+        nav_msgs::Odometry endOdomMsg;
+        for (int i = 0; i < (int)odomQueue.size(); ++i)
+        {
+            endOdomMsg = odomQueue[i];
+            if (endOdomMsg.header.stamp.toSec() < timeScanEnd)
+                continue;
+            else
+                break;
+        }
+
+        if (int(round(startOdomMsg.pose.covariance[0])) != int(round(endOdomMsg.pose.covariance[0])))
+            return;
+
+        Eigen::Affine3f transBegin = pcl::getTransformation(
+            startOdomMsg.pose.pose.position.x, startOdomMsg.pose.pose.position.y, startOdomMsg.pose.pose.position.z,
+            roll, pitch, yaw);
+
+        tf2::fromMsg(endOdomMsg.pose.pose.orientation, orientation);
+        tf2::Matrix3x3(orientation).getRPY(roll, pitch, yaw);
+        Eigen::Affine3f transEnd = pcl::getTransformation(
+            endOdomMsg.pose.pose.position.x, endOdomMsg.pose.pose.position.y, endOdomMsg.pose.pose.position.z,
+            roll, pitch, yaw);
+
+        Eigen::Affine3f transBt = transBegin.inverse() * transEnd;
+        float rollIncre, pitchIncre, yawIncre;
+        pcl::getTranslationAndEulerAngles(transBt, odomIncreX, odomIncreY, odomIncreZ, rollIncre, pitchIncre, yawIncre);
+
+        odomDeskewFlag = true;
+    }
+
+    void findRotation(double pointTime, float *rotXCur, float *rotYCur, float *rotZCur)
+    {
+        *rotXCur = 0; *rotYCur = 0; *rotZCur = 0;
+
+        int imuPointerFront = 0;
+        while (imuPointerFront < imuPointerCur)
+        {
+            if (pointTime < imuTime[imuPointerFront])
+                break;
+            ++imuPointerFront;
+        }
+
+        if (pointTime > imuTime[imuPointerFront] || imuPointerFront == 0)
+        {
+            *rotXCur = imuRotX[imuPointerFront];
+            *rotYCur = imuRotY[imuPointerFront];
+            *rotZCur = imuRotZ[imuPointerFront];
+        } else {
+            int imuPointerBack = imuPointerFront - 1;
+            double ratioFront = (pointTime - imuTime[imuPointerBack]) / (imuTime[imuPointerFront] - imuTime[imuPointerBack]);
+            double ratioBack = (imuTime[imuPointerFront] - pointTime) / (imuTime[imuPointerFront] - imuTime[imuPointerBack]);
+            *rotXCur = imuRotX[imuPointerFront] * ratioFront + imuRotX[imuPointerBack] * ratioBack;
+            *rotYCur = imuRotY[imuPointerFront] * ratioFront + imuRotY[imuPointerBack] * ratioBack;
+            *rotZCur = imuRotZ[imuPointerFront] * ratioFront + imuRotZ[imuPointerBack] * ratioBack;
+        }
+    }
+
+    void findPosition(double relTime, float *posXCur, float *posYCur, float *posZCur)
+    {
+        *posXCur = 0; *posYCur = 0; *posZCur = 0;
+    }
+
+    PointType deskewPoint(PointType *point, double relTime)
+    {
+        if (deskewFlag == -1 || cloudInfo.imu_available == false)
+            return *point;
+
+        double pointTime = timeScanCur + relTime;
+
+        float rotXCur, rotYCur, rotZCur;
+        findRotation(pointTime, &rotXCur, &rotYCur, &rotZCur);
+
+        float posXCur, posYCur, posZCur;
+        findPosition(relTime, &posXCur, &posYCur, &posZCur);
+
+        if (firstPointFlag == true)
+        {
+            transStartInverse = (pcl::getTransformation(posXCur, posYCur, posZCur, rotXCur, rotYCur, rotZCur)).inverse();
+            firstPointFlag = false;
+        }
+
+        Eigen::Affine3f transFinal = pcl::getTransformation(posXCur, posYCur, posZCur, rotXCur, rotYCur, rotZCur);
+        Eigen::Affine3f transBt = transStartInverse * transFinal;
+
+        PointType newPoint;
+        newPoint.x = transBt(0,0) * point->x + transBt(0,1) * point->y + transBt(0,2) * point->z + transBt(0,3);
+        newPoint.y = transBt(1,0) * point->x + transBt(1,1) * point->y + transBt(1,2) * point->z + transBt(1,3);
+        newPoint.z = transBt(2,0) * point->x + transBt(2,1) * point->y + transBt(2,2) * point->z + transBt(2,3);
+        newPoint.intensity = point->intensity;
+
+        return newPoint;
+    }
+
+    void projectPointCloud()
+    {
+        int cloudSize = laserCloudIn->points.size();
+        for (int i = 0; i < cloudSize; ++i)
+        {
+            PointType thisPoint;
+            thisPoint.x = laserCloudIn->points[i].x;
+            thisPoint.y = laserCloudIn->points[i].y;
+            thisPoint.z = laserCloudIn->points[i].z;
+            thisPoint.intensity = laserCloudIn->points[i].intensity;
+
+            float range = pointDistance(thisPoint);
+            if (range < lidarMinRange || range > lidarMaxRange)
+                continue;
+
+            int rowIdn = laserCloudIn->points[i].ring;
+            if (ringFlag == 2) {
+                float verticalAngle = atan2(thisPoint.z,
+                    sqrt(thisPoint.x * thisPoint.x + thisPoint.y * thisPoint.y)) * 180 / M_PI;
+                rowIdn = (verticalAngle + (N_SCAN - 1)) / 2.0;
+            }
+
+            if (rowIdn < 0 || rowIdn >= N_SCAN)
+                continue;
+
+            if (rowIdn % downsampleRate != 0)
+                continue;
+
+            int columnIdn = -1;
+            if (sensor == SensorType::VELODYNE || sensor == SensorType::OUSTER)
+            {
+                float horizonAngle = atan2(thisPoint.x, thisPoint.y) * 180 / M_PI;
+                static float ang_res_x = 360.0/float(Horizon_SCAN);
+                columnIdn = -round((horizonAngle-90.0)/ang_res_x) + Horizon_SCAN/2;
+                if (columnIdn >= Horizon_SCAN)
+                    columnIdn -= Horizon_SCAN;
+            }
+            else if (sensor == SensorType::LIVOX)
+            {
+                columnIdn = columnIdnCountVec[rowIdn];
+                columnIdnCountVec[rowIdn] += 1;
+            }
+
+            if (columnIdn < 0 || columnIdn >= Horizon_SCAN)
+                continue;
+
+            if (rangeMat.at<float>(rowIdn, columnIdn) != FLT_MAX)
+                continue;
+
+            thisPoint = deskewPoint(&thisPoint, laserCloudIn->points[i].time);
+
+            rangeMat.at<float>(rowIdn, columnIdn) = range;
+
+            int index = columnIdn + rowIdn * Horizon_SCAN;
+            fullCloud->points[index] = thisPoint;
+        }
+    }
+
+    void cloudExtraction()
+    {
+        int count = 0;
+        for (int i = 0; i < N_SCAN; ++i)
+        {
+            cloudInfo.start_ring_index[i] = count - 1 + 5;
+            for (int j = 0; j < Horizon_SCAN; ++j)
+            {
+                if (rangeMat.at<float>(i,j) != FLT_MAX)
+                {
+                    cloudInfo.point_col_ind[count] = j;
+                    cloudInfo.point_range[count] = rangeMat.at<float>(i,j);
+                    extractedCloud->push_back(fullCloud->points[j + i*Horizon_SCAN]);
+                    ++count;
+                }
+            }
+            cloudInfo.end_ring_index[i] = count -1 - 5;
+        }
+    }
+
+    void publishClouds()
+    {
+        cloudInfo.header = cloudHeader;
+        cloudInfo.cloud_deskewed = publishCloud(pubExtractedCloud, extractedCloud, cloudHeader.stamp, lidarFrame);
+        pubLaserCloudInfo.publish(cloudInfo);
+    }
+};
+
+
+int main(int argc, char** argv)
+{
+    ros::init(argc, argv, "liwo_sam_imageProjection");
+
+    ImageProjection IP;
+
+    ROS_INFO("\033[1;32m----> Image Projection Started.\033[0m");
+
+    // Multi-threaded spinner to handle separate callback queues
+    ros::AsyncSpinner spinner(4);
+    spinner.start();
+    ros::waitForShutdown();
+
+    return 0;
+}

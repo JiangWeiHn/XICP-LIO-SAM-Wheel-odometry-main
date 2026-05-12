@@ -1,0 +1,31 @@
+<launch>
+  <arg name="params_file" default="$(find liwo_sam)/config/params.yaml"/>
+
+  <!-- Load parameters -->
+  <rosparam file="$(arg params_file)" command="load"/>
+
+  <!-- Static TF: map -> odom -->
+  <node pkg="tf2_ros" type="static_transform_publisher" name="map_to_odom"
+        args="0 0 0 0 0 0 map odom"/>
+
+  <!-- IMU Preintegration -->
+  <node pkg="liwo_sam" type="liwo_sam_imuPreintegration" name="liwo_sam_imuPreintegration"
+        output="screen"/>
+
+  <!-- Image Projection -->
+  <node pkg="liwo_sam" type="liwo_sam_imageProjection" name="liwo_sam_imageProjection"
+        output="screen"/>
+
+  <!-- Feature Extraction -->
+  <node pkg="liwo_sam" type="liwo_sam_featureExtraction" name="liwo_sam_featureExtraction"
+        output="screen"/>
+
+  <!-- Map Optimization -->
+  <node pkg="liwo_sam" type="liwo_sam_mapOptimization" name="liwo_sam_mapOptimization"
+        output="screen"/>
+
+  <!-- RViz -->
+  <node pkg="rviz" type="rviz" name="rviz"
+        args="-d $(find liwo_sam)/config/rviz2.rviz"
+        output="screen"/>
+</launch>
